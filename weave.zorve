@@ -1,0 +1,786 @@
+# quilnath-weave: a compiler for a subset of Quilnath, written in Quilnath.
+# It compiles .zorve source to a self-contained Python program.
+#
+# Usage:  quilnath run weave.zorve INPUT.zorve OUTPUT.py
+# Debug:  quilnath run weave.zorve --tokens INPUT.zorve
+#         quilnath run weave.zorve --ast INPUT.zorve
+#
+# The subset is documented in README.md. Parsing is a shunting-yard
+# fold over tokens with an explicit operator stack: no recursion,
+# no branches -- selection is always pick on data.
+
+# ---------------------------------------------------------------- tokens
+# Token: (kind, value) where kind is one of
+#   int, float, str, bool, ident, kw, op, eof
+# Tokenizer state is a record:
+#   {mode, buf, tokens, err}
+# mode: "normal" | "string" | "number" | "ident" | "comment" | "op"
+# "op" mode collects a possible multi-character operator.
+
+def is_digit(ch) = ch >= "0" & ch <= "9"
+def is_ident_start(ch) = (ch >= "a" & ch <= "z") | (ch >= "A" & ch <= "Z") | ch == "_"
+def is_ident_part(ch) = is_ident_start(ch) | is_digit(ch)
+def is_space(ch) = ch == " " | ch == "\t" | ch == "\r" | ch == "\n"
+
+def tok_emit(state, kind, value) =
+    {mode: "normal", buf: "", tokens: append(state.tokens, (kind, value)), err: state.err}
+
+def tok_flush_number(state) =
+    let text = state.buf
+    in pick(length(text) == 0, state,
+      pick(elem(chars(text), ".") | elem(chars(text), "e") | elem(chars(text), "E"),
+        let r = parseFloat(text) in pick(r[0], tok_emit(state, "float", r[1]), {mode: "normal", buf: "", tokens: state.tokens, err: "bad number: " + text}),
+        let r = parseInt(text) in pick(r[0], tok_emit(state, "int", r[1]), {mode: "normal", buf: "", tokens: state.tokens, err: "bad number: " + text})))
+
+def tok_flush_ident(state) =
+    pick(length(state.buf) == 0, state,
+      pick(state.buf == "def" | state.buf == "let" | state.buf == "in" | state.buf == "fn",
+        tok_emit(state, "kw", state.buf),
+        pick(state.buf == "true" | state.buf == "false",
+          tok_emit(state, "bool", state.buf == "true"),
+          tok_emit(state, "ident", state.buf))))
+
+def tok_flush_op(state) =
+    pick(length(state.buf) == 0, state, tok_emit(state, "op", state.buf))
+
+def tok_flush(state) =
+    pick(state.mode == "number", tok_flush_number(state),
+      pick(state.mode == "ident", tok_flush_ident(state),
+        pick(state.mode == "op", tok_flush_op(state),
+          pick(state.mode == "string", {mode: "normal", buf: "", tokens: state.tokens, err: "unterminated string"}, state))))
+
+def tok_normal(state, ch) =
+    pick(ch == "\"", {mode: "string", buf: "", tokens: state.tokens, err: state.err},
+      pick(ch == "#", {mode: "comment", buf: "", tokens: state.tokens, err: state.err},
+        pick(is_space(ch), state,
+          pick(is_digit(ch), {mode: "number", buf: ch, tokens: state.tokens, err: state.err},
+            pick(is_ident_start(ch), {mode: "ident", buf: ch, tokens: state.tokens, err: state.err},
+              pick(ch == "." | ch == "(" | ch == ")" | ch == "[" | ch == "]" | ch == "{" | ch == "}" | ch == "," | ch == ":",
+                tok_emit(state, "op", ch),
+                pick(ch == "?" | ch == ";", {mode: "normal", buf: "", tokens: state.tokens, err: "forbidden character: " + ch},
+                  pick(ch == "&" | ch == "|" | ch == "=" | ch == "!" | ch == "<" | ch == ">" | ch == "*" | ch == "+" | ch == "-" | ch == "/" | ch == "%",
+                    {mode: "op", buf: ch, tokens: state.tokens, err: state.err},
+                    {mode: "normal", buf: "", tokens: state.tokens, err: "unexpected character: " + ch}))))))))
+
+def tok_string(state, ch) =
+    pick(ch == "\"", tok_emit(state, "str", state.buf),
+      pick(ch == "\\", {mode: "string-esc", buf: state.buf, tokens: state.tokens, err: state.err},
+        pick(ch == "\n", {mode: "normal", buf: "", tokens: state.tokens, err: "unterminated string"},
+          {mode: "string", buf: state.buf + ch, tokens: state.tokens, err: state.err})))
+
+def tok_string_esc(state, ch) =
+    pick(ch == "n", {mode: "string", buf: state.buf + "\n", tokens: state.tokens, err: state.err},
+      pick(ch == "t", {mode: "string", buf: state.buf + "\t", tokens: state.tokens, err: state.err},
+        pick(ch == "r", {mode: "string", buf: state.buf + "\r", tokens: state.tokens, err: state.err},
+          pick(ch == "\\" | ch == "\"", {mode: "string", buf: state.buf + ch, tokens: state.tokens, err: state.err},
+            {mode: "string", buf: state.buf + ch, tokens: state.tokens, err: "bad escape: " + ch}))))
+
+def tok_number(state, ch) =
+    pick(is_digit(ch) | ch == "." | ch == "e" | ch == "E" | ch == "+" | ch == "-",
+      {mode: "number", buf: state.buf + ch, tokens: state.tokens, err: state.err},
+      tok_normal(tok_flush_number(state), ch))
+
+def tok_ident(state, ch) =
+    pick(is_ident_part(ch), {mode: "ident", buf: state.buf + ch, tokens: state.tokens, err: state.err},
+      tok_normal(tok_flush_ident(state), ch))
+
+def tok_comment(state, ch) =
+    pick(ch == "\n", {mode: "normal", buf: "", tokens: state.tokens, err: state.err}, state)
+
+def tok_op(state, ch) =
+    let cand = state.buf + ch
+    in pick(elem(["==", "!=", "<=", ">=", "**", "=>"], cand), tok_emit(state, "op", cand),
+      pick(ch == "&" | ch == "|" | ch == "+" | ch == "-" | ch == "*" | ch == "/" | ch == "%" | ch == "=" | ch == "!" | ch == "<" | ch == ">",
+        {mode: "op", buf: ch, tokens: state.tokens, err: state.err},
+        tok_normal(tok_flush_op(state), ch)))
+
+def tok_step(state, ch) =
+    pick(length(state.err) > 0, state,
+      pick(state.mode == "string", tok_string(state, ch),
+        pick(state.mode == "string-esc", tok_string_esc(state, ch),
+          pick(state.mode == "number", tok_number(state, ch),
+            pick(state.mode == "ident", tok_ident(state, ch),
+              pick(state.mode == "comment", tok_comment(state, ch),
+                pick(state.mode == "op", tok_op(state, ch), tok_normal(state, ch))))))))
+
+def tokenize(text) =
+    let flushed = tok_flush(fold(tok_step, {mode: "normal", buf: "", tokens: [], err: ""}, chars(text)))
+    in pick(length(flushed.err) > 0, (flushed.tokens, flushed.err),
+      (append(flushed.tokens, ("eof", "")), ""))
+
+# ------------------------------------------------------- shunting-yard
+# Parse state record:
+#   {pos, out, ops, expect, err, await_let_name, await_let_eq, let_name,
+#    collect, collect_buf}
+# ops entries are lists (top = last element):
+#   ["bin", op]  ["unary", op]  ["LP", hasComma, elemCount]
+#   ["LB", elemCount]  ["REC", fields]  ["FIELD", name]
+#   ["CALL", count]  ["LET", name]  ["LETBODY", name, value]
+#   ["FN", params]
+
+def prec(op) =
+    pick(op == "|", 1,
+      pick(op == "&", 2,
+        pick(op == "<" | op == "<=" | op == ">" | op == ">=" | op == "==" | op == "!=", 3,
+          pick(op == "+" | op == "-", 4,
+            pick(op == "*" | op == "/" | op == "%", 5, 6)))))
+
+def is_bin_op(op) = op == "|" | op == "&" | op == "+" | op == "-" | op == "*" | op == "/" | op == "%" | op == "**" | op == "<" | op == "<=" | op == ">" | op == ">=" | op == "==" | op == "!="
+
+# Total helpers: never error on empty input, so eager pick arms stay safe.
+def drop_last(xs) = pick(length(xs) == 0, fn() => [], fn() => take(length(xs) - 1, xs))()
+def top_entry(xs, dummy) = pick(length(xs) == 0, fn() => dummy, fn() => lastOr([], xs))()
+def top_kind(xs) = pick(length(xs) == 0, fn() => "", fn() => lastOr([], xs)[0])()
+def entry_prec(entry) = pick(entry[0] != "bin", fn() => 0, fn() => prec(entry[1]))()
+
+def pop_bin(out, op) =
+    pick(length(out) < 2, (out, "binary operator '" + op + "' is missing an operand"),
+      let right = lastOr([], out) in let rest = drop_last(out)
+      in let left = lastOr([], rest) in let rest2 = drop_last(rest)
+         in (append(rest2, ["bin", op, left, right]), ""))
+
+def pop_unary(out, op) =
+    pick(length(out) < 1, (out, "unary operator '" + op + "' is missing an operand"),
+      (append(drop_last(out), ["unary", op, lastOr([], out)]), ""))
+
+# Apply one ops entry (binary / unary / LETBODY / FN) to out.
+# Dispatches through a thunk: pick is eager, so branch bodies that
+# index entry[1]/entry[2] must be deferred until the kind is known.
+def apply_entry(out, entry) =
+    let handler = pick(entry[0] == "bin", fn() => pop_bin(out, entry[1]),
+      pick(entry[0] == "unary", fn() => pop_unary(out, entry[1]),
+        pick(entry[0] == "LETBODY", fn() => pick(length(out) < 1, (out, "let body is missing"), (append(drop_last(out), ["let", entry[1], entry[2], lastOr([], out)]), "")),
+          pick(entry[0] == "FN", fn() => pick(length(out) < 1, (out, "fn body is missing"), (append(drop_last(out), ["fn", entry[1], lastOr([], out)]), "")),
+            fn() => (out, "internal: cannot apply " + entry[0])))))
+    in handler()
+
+# Pop ops until the marker of `kind` is on top (not popped). Applies
+# binary / unary / LETBODY / FN entries along the way.
+# Returns (out, ops, err).
+def pop_until(out, ops, kind) =
+    let step = fn(state, entry) =>
+        pick(state[2] != "" | state[3], state,
+          pick(entry[0] == kind, (state[0], state[1], "", true),
+            let r = apply_entry(state[0], entry)
+            in pick(r[1] != "", (state[0], state[1], r[1], false), (r[0], tail(state[1]), "", false))))
+    in let done = fold(step, (out, reverse(ops), "", false), reverse(ops))
+       in pick(done[2] != "", (done[0], reverse(done[1]), done[2]),
+            pick(done[3], (done[0], reverse(done[1]), ""), (done[0], reverse(done[1]), "unmatched delimiter")))
+
+# Close a FIELD: ops top must be ["FIELD", name]. Pops the value from out
+# and appends (name, value) to the nearest REC marker below.
+# Returns (out, ops, err).
+def close_field(out, ops) =
+    pick(length(ops) == 0 | top_kind(ops) != "FIELD", (out, ops, "expected a record field"),
+      let field_name = top_entry(ops, ["FIELD", ""])[1]
+      in pick(length(out) < 1, (out, ops, "record field is missing a value"),
+        let value = lastOr([], out) in let new_out = drop_last(out)
+        in let rest_ops = drop_last(ops)
+           in let upd = fn(state, entry) =>
+                  pick(state[1], state,
+                    pick(entry[0] == "REC", fn() => (append(state[0], ["REC", append(entry[1], (field_name, value))]), true), fn() => (append(state[0], entry), state[1]))())
+              in let rebuilt = fold(upd, ([], false), rest_ops)
+                 in pick(rebuilt[1], (new_out, rebuilt[0], ""), (new_out, rest_ops, "record field outside a record"))))
+
+# Nearest delimiter marker kind in ops, scanning from the top.
+def nearest_marker(ops) =
+    let step = fn(state, entry) =>
+        pick(state[1], state,
+          pick(entry[0] == "LP" | entry[0] == "LB" | entry[0] == "REC" | entry[0] == "FIELD" | entry[0] == "IDX", (entry[0], true), state))
+    in fold(step, ("", false), reverse(ops))[0]
+
+# Bump the topmost LP (hasComma, count) and, if directly below it, a CALL.
+def bump_lp(ops) =
+    let step = fn(state, entry) =>
+        pick(entry[0] == "LP" & !state[1], (append(state[0], ["LP", true, entry[2] + 1]), true, state[2]),
+          pick(entry[0] == "CALL" & state[1] & !state[2], (append(state[0], ["CALL", entry[1] + 1]), state[1], true),
+            (append(state[0], entry), state[1], state[2])))
+    in reverse(fold(step, ([], false, false), reverse(ops))[0])
+
+def bump_lb(ops) =
+    let step = fn(state, entry) =>
+        pick(entry[0] == "LB" & !state[1], (append(state[0], ["LB", entry[1] + 1]), true),
+          (append(state[0], entry), state[1]))
+    in reverse(fold(step, ([], false), reverse(ops))[0])
+
+def handle_comma(state) =
+    let nearest = nearest_marker(state.ops)
+    in pick(nearest == "FIELD",
+      fn() => let r1 = pop_until(state.out, state.ops, "FIELD")
+              in pick(r1[2] != "", fn() => mk_err(state, r1[2]),
+                fn() => let r2 = close_field(r1[0], r1[1]) in pick(r2[2] != "", fn() => mk_err(state, r2[2]), fn() => mk_state(state, r2[0], r2[1], true))())(),
+      fn() => pick(nearest == "LP" | nearest == "LB",
+        fn() => let r1 = pop_until(state.out, state.ops, nearest) in pick(r1[2] != "", fn() => mk_err(state, r1[2]), fn() => mk_state(state, r1[0], r1[1], true))(),
+        fn() => mk_err(state, "comma outside a delimiter"))())()
+
+# Shared helpers to build states with an error or with new out/ops.
+def mk_err(state, message) =
+    {pos: state.pos, out: state.out, ops: state.ops, expect: state.expect, err: message, await_let_name: false, await_let_eq: false, let_name: "", collect: "", collect_buf: [], await_field: false, toks: state.toks}
+
+def mk_state(state, out, ops, expect) =
+    {pos: state.pos, out: out, ops: ops, expect: expect, err: "", await_let_name: false, await_let_eq: false, let_name: "", collect: "", collect_buf: [], await_field: false, toks: state.toks}
+
+def pop_nodes(out, count) =
+    take(max(0, length(out) - count), out)
+
+def take_nodes(out, count) =
+    drop(max(0, length(out) - count), out)
+
+# Close ')': pop to LP, build tuple / grouping / call / unit.
+def close_paren_call(state, r1, lp, ops1, count) =
+    let ops2 = drop_last(ops1)
+    in pick(length(r1[0]) < 1, fn() => mk_err(state, "call is missing a function"),
+      fn() => let args = take_nodes(r1[0], count) in let rest = pop_nodes(r1[0], count)
+              in mk_state(state, append(pop_nodes(rest, 1), ["call", lastOr([], rest), args]), ops2, false))()
+
+def close_paren_body(state, r1) =
+    let lp = top_entry(r1[1], ["LP", 0]) in let ops1 = drop_last(r1[1])
+    in let count = length(r1[0]) - lp[1]
+       in pick(state.expect & count > 0, fn() => mk_err(state, "expected an expression before ')'"),
+         fn() => pick(top_kind(ops1) == "CALL",
+           fn() => close_paren_call(state, r1, lp, ops1, count),
+           fn() => pick(count == 0, fn() => mk_state(state, append(r1[0], ["unit"]), ops1, false),
+                     fn() => pick(count == 1, fn() => mk_state(state, r1[0], ops1, false),
+                               fn() => mk_state(state, append(pop_nodes(r1[0], count), ["tuple", take_nodes(r1[0], count)]), ops1, false))())())())()
+
+def handle_close_paren(state) =
+    let lp_len = pick(top_kind(state.ops) == "LP", fn() => top_entry(state.ops, ["LP", 0])[1], fn() => 0)()
+    in pick(state.expect & length(state.out) > lp_len, fn() => mk_err(state, "expected an expression before ')'"),
+      fn() => let r1 = pop_until(state.out, state.ops, "LP")
+              in pick(r1[2] != "", fn() => mk_err(state, r1[2]),
+                fn() => pick(length(r1[1]) == 0, fn() => mk_err(state, "unmatched ')'"),
+                  fn() => close_paren_body(state, r1))())())()
+
+# Close ']': list literal or index.
+def handle_close_bracket(state) =
+    let nearest = nearest_marker(state.ops)
+    in pick(nearest == "IDX",
+      fn() => let r1 = pop_until(state.out, state.ops, "IDX")
+              in pick(r1[2] != "", fn() => mk_err(state, r1[2]),
+                fn() => pick(length(r1[0]) < 2, fn() => mk_err(state, "index is missing a target or index"),
+                  fn() => let index_node = lastOr([], r1[0]) in let rest1 = pop_nodes(r1[0], 1)
+                          in let target = lastOr([], rest1) in let out1 = pop_nodes(rest1, 1)
+                             in mk_state(state, append(out1, ["index", target, index_node]), drop_last(r1[1]), false))())(),
+      fn() => pick(nearest == "LB",
+        fn() => let r1 = pop_until(state.out, state.ops, "LB")
+                in pick(r1[2] != "", fn() => mk_err(state, r1[2]),
+                  fn() => pick(length(r1[1]) == 0, fn() => mk_err(state, "unmatched ']'"),
+                    fn() => let lb = top_entry(r1[1], ["LB", 0]) in let ops1 = drop_last(r1[1])
+                            in let count = length(r1[0]) - lb[1]
+                               in pick(state.expect & count > 0, fn() => mk_err(state, "expected an expression before ']'"),
+                                 fn() => mk_state(state, append(pop_nodes(r1[0], count), ["list", take_nodes(r1[0], count)]), ops1, false))())())(),
+        fn() => mk_err(state, "unmatched ']'"))())()
+
+# Close '}': close a pending field first, then the record.
+def handle_close_brace(state) =
+    let nearest = nearest_marker(state.ops)
+    in let stage1 = pick(nearest == "FIELD",
+        fn() => let r1 = pop_until(state.out, state.ops, "FIELD") in pick(r1[2] != "", fn() => (r1[0], r1[1], r1[2]), fn() => close_field(r1[0], r1[1]))(),
+        fn() => (state.out, state.ops, ""))()
+       in pick(stage1[2] != "", fn() => mk_err(state, stage1[2]),
+         fn() => let r2 = pop_until(stage1[0], stage1[1], "REC")
+                 in pick(r2[2] != "", fn() => mk_err(state, r2[2]),
+                   fn() => pick(length(r2[1]) == 0, fn() => mk_err(state, "unmatched '}'"),
+                     fn() => let rec = top_entry(r2[1], ["REC", []]) in mk_state(state, append(r2[0], ["record", rec[1]]), drop_last(r2[1]), false))())())()
+
+# Push a binary operator, popping higher-precedence operators first.
+def handle_binary(state, op) =
+    let step = fn(st, entry) =>
+        pick(st[2] != "" | st[3], st,
+          pick(entry[0] == "unary", let r = apply_entry(st[0], entry) in (r[0], tail(st[1]), r[1], false),
+            pick(entry[0] == "bin" & (entry_prec(entry) > prec(op) | (entry_prec(entry) == prec(op) & op != "**")),
+              let r = apply_entry(st[0], entry) in (r[0], tail(st[1]), r[1], false),
+              (st[0], st[1], "", true))))
+    in let done = fold(step, (state.out, reverse(state.ops), "", false), reverse(state.ops))
+       in pick(done[2] != "", mk_err(state, done[2]),
+         mk_state(state, done[0], append(reverse(done[1]), ["bin", op]), true))
+
+def with_pos(state, pos) =
+    {pos: pos, out: state.out, ops: state.ops, expect: state.expect, err: state.err,
+     await_let_name: state.await_let_name, await_let_eq: state.await_let_eq,
+     let_name: state.let_name, collect: state.collect, collect_buf: state.collect_buf,
+     await_field: state.await_field, toks: state.toks}
+
+def parse_step(state, i) =
+    pick(state.err != "" | i < state.pos, state,
+      pick(state.await_let_name,
+        pick(i < length(tokens_of(state)) & tokens_of(state)[i][0] == "ident",
+          {pos: i + 1, out: state.out, ops: state.ops, expect: state.expect, err: "", await_let_name: false, await_let_eq: true, let_name: tokens_of(state)[i][1], collect: "", collect_buf: [], await_field: false, toks: state.toks},
+          mk_err(state, "expected a name after 'let'")),
+        pick(state.await_let_eq,
+          pick(i < length(tokens_of(state)) & tokens_of(state)[i] == ("op", "="),
+            {pos: i + 1, out: state.out, ops: append(state.ops, ["LET", state.let_name]), expect: true, err: "", await_let_name: false, await_let_eq: false, let_name: "", collect: "", collect_buf: [], await_field: false, toks: state.toks},
+            mk_err(state, "expected '=' after let name")),
+          pick(state.await_field,
+            pick(i < length(tokens_of(state)) & tokens_of(state)[i][0] == "ident",
+              pick(length(state.out) < 1, mk_err(state, "field access is missing a target"),
+                {pos: i + 1, out: append(pop_nodes(state.out, 1), ["field", lastOr([], state.out), tokens_of(state)[i][1]]), ops: state.ops, expect: false, err: "", await_let_name: false, await_let_eq: false, let_name: "", collect: "", collect_buf: [], await_field: false, toks: state.toks}),
+              mk_err(state, "expected a field name after '.'")),
+            pick(state.collect == "fn",
+              pick(i < length(tokens_of(state)) & tokens_of(state)[i] == ("op", ")"),
+                {pos: i + 1, out: state.out, ops: state.ops, expect: state.expect, err: "", await_let_name: false, await_let_eq: false, let_name: "", collect: "fnarrow", collect_buf: state.collect_buf, await_field: false, toks: state.toks},
+                pick(i < length(tokens_of(state)) & tokens_of(state)[i][0] == "ident",
+                  {pos: i + 1, out: state.out, ops: state.ops, expect: state.expect, err: "", await_let_name: false, await_let_eq: false, let_name: "", collect: "fn", collect_buf: append(state.collect_buf, tokens_of(state)[i][1]), await_field: false, toks: state.toks},
+                  pick(i < length(tokens_of(state)) & (tokens_of(state)[i] == ("op", "(") | tokens_of(state)[i] == ("op", ",")),
+                    {pos: i + 1, out: state.out, ops: state.ops, expect: state.expect, err: "", await_let_name: false, await_let_eq: false, let_name: "", collect: "fn", collect_buf: state.collect_buf, await_field: false, toks: state.toks},
+                    mk_err(state, "bad fn parameter list")))),
+              pick(state.collect == "fnarrow",
+                pick(i < length(tokens_of(state)) & tokens_of(state)[i] == ("op", "=>"),
+                  {pos: i + 1, out: state.out, ops: append(state.ops, ["FN", state.collect_buf]), expect: true, err: "", await_let_name: false, await_let_eq: false, let_name: "", collect: "", collect_buf: [], await_field: false, toks: state.toks},
+                  mk_err(state, "expected '=>' after fn parameters")),
+                parse_token(state, i)))))))
+
+# The token list is carried in the state under `toks` via a helper:
+# parse_step receives the index; tokens are stored in the global below
+# by parse_expr_tokens through the state record field `toks`.
+def tokens_of(state) = state.toks
+
+def parse_token(state, i) = with_pos(parse_token_inner(state, i), i + 1)
+
+def parse_token_inner(state, i) =
+    let tok = state.toks[i]
+    in pick(tok[0] == "eof", state,
+      pick(tok[0] == "int", pick(state.expect, mk_state(state, append(state.out, ["int", tok[1]]), state.ops, false), mk_err(state, "unexpected integer")),
+        pick(tok[0] == "float", pick(state.expect, mk_state(state, append(state.out, ["float", tok[1]]), state.ops, false), mk_err(state, "unexpected float")),
+          pick(tok[0] == "str", pick(state.expect, mk_state(state, append(state.out, ["str", tok[1]]), state.ops, false), mk_err(state, "unexpected string")),
+            pick(tok[0] == "bool", pick(state.expect, mk_state(state, append(state.out, ["bool", tok[1]]), state.ops, false), mk_err(state, "unexpected boolean")),
+              pick(tok[0] == "ident", pick(state.expect, mk_state(state, append(state.out, ["var", tok[1]]), state.ops, false), mk_err(state, "unexpected identifier '" + toString(tok[1]) + "'")),
+                pick(tok[0] == "kw",
+                  pick(tok[1] == "let", pick(state.expect, {pos: state.pos, out: state.out, ops: state.ops, expect: state.expect, err: "", await_let_name: true, await_let_eq: false, let_name: "", collect: "", collect_buf: [], await_field: false, toks: state.toks}, mk_err(state, "unexpected 'let'")),
+                    pick(tok[1] == "fn", pick(state.expect, {pos: state.pos, out: state.out, ops: state.ops, expect: state.expect, err: "", await_let_name: false, await_let_eq: false, let_name: "", collect: "fn", collect_buf: [], await_field: false, toks: state.toks}, mk_err(state, "unexpected 'fn'")),
+                      pick(tok[1] == "in",
+                        fn() => let r1 = pop_until(state.out, state.ops, "LET")
+                                in pick(r1[2] != "", fn() => mk_err(state, r1[2]),
+                                  fn() => pick(length(r1[1]) == 0, fn() => mk_err(state, "'in' without 'let'"),
+                                    fn() => let let_entry = top_entry(r1[1], ["LET", ""]) in let ops1 = drop_last(r1[1])
+                                            in pick(length(r1[0]) < 1, fn() => mk_err(state, "let value is missing"),
+                                              fn() => mk_state(state, drop_last(r1[0]), append(ops1, ["LETBODY", let_entry[1], lastOr([], r1[0])]), true))())())(),
+                        fn() => mk_err(state, "unexpected keyword '" + toString(tok[1]) + "'"))())),
+                  pick(tok[0] == "op",
+                    pick(tok[1] == "(", pick(state.expect, mk_state(state, state.out, append(state.ops, ["LP", length(state.out)]), true), mk_state(state, state.out, append(append(state.ops, ["CALL"]), ["LP", length(state.out)]), true)),
+                      pick(tok[1] == ")", handle_close_paren(state),
+                        pick(tok[1] == "[", pick(state.expect, mk_state(state, state.out, append(state.ops, ["LB", length(state.out)]), true), mk_state(state, state.out, append(state.ops, ["IDX"]), true)),
+                          pick(tok[1] == "]", handle_close_bracket(state),
+                            pick(tok[1] == "{", pick(state.expect, mk_state(state, state.out, append(state.ops, ["REC", []]), true), mk_err(state, "unexpected '{'")),
+                              pick(tok[1] == "}", handle_close_brace(state),
+                                pick(tok[1] == ",", handle_comma(state),
+                                  pick(tok[1] == ":",
+                                    pick(top_kind(state.out) == "var" & top_kind(state.ops) == "REC",
+                                      fn() => {pos: state.pos, out: pop_nodes(state.out, 1), ops: append(state.ops, ["FIELD", top_entry(state.out, ["var", ""])[1]]), expect: true, err: "", await_let_name: false, await_let_eq: false, let_name: "", collect: "", collect_buf: [], await_field: false, toks: state.toks},
+                                      fn() => mk_err(state, "expected a field name before ':'"))(),
+                                    pick(tok[1] == ".", pick(!state.expect, {pos: state.pos, out: state.out, ops: state.ops, expect: state.expect, err: "", await_let_name: false, await_let_eq: false, let_name: "", collect: "", collect_buf: [], await_field: true, toks: state.toks}, mk_err(state, "unexpected '.'")),
+                                      pick(tok[1] == "-" | tok[1] == "!", pick(state.expect, mk_state(state, state.out, append(state.ops, ["unary", tok[1]]), true), handle_binary(state, tok[1])),
+                                        pick(is_bin_op(tok[1]), pick(!state.expect, handle_binary(state, tok[1]), mk_err(state, "unexpected operator '" + toString(tok[1]) + "'")),
+                                          mk_err(state, "unexpected operator '" + toString(tok[1]) + "'")))))))))))),
+                  mk_err(state, "unexpected token")))))))))
+def finish_single(out) =
+    pick(length(out) == 1, fn() => (out[0], ""), fn() => ((), "expected a single expression"))()
+
+def finish_drain(done) =
+    let drain = fn(st, entry) => pick(st[1] != "", st, let r = apply_entry(st[0], entry) in (r[0], r[1]))
+    in let final = fold(drain, (done.out, ""), reverse(done.ops))
+       in pick(final[1] != "", fn() => ((), final[1]), fn() => finish_single(final[0]))()
+
+def parse_expr_tokens(tokens) =
+    let init = {pos: 0, out: [], ops: [], expect: true, err: "", await_let_name: false, await_let_eq: false, let_name: "", collect: "", collect_buf: [], await_field: false, toks: tokens}
+    in let done = fold(parse_step, init, range(length(tokens)))
+       in pick(done.err != "", fn() => ((), done.err),
+            pick(length(done.ops) > 0, fn() => finish_drain(done), fn() => finish_single(done.out)))()
+
+# ------------------------------------------------------- code generation
+let builtin_map = [
+    ("print", "_print"), ("printErr", "_printErr"), ("writeStdout", "_writeStdout"),
+    ("writeStdoutBytes", "_writeStdoutBytes"), ("length", "_length"), ("range", "_range"),
+    ("map", "_map"), ("filter", "_filter"), ("fold", "_fold"), ("foldr", "_foldr"),
+    ("scan", "_scan"), ("iterate", "_iterate"), ("trace", "_trace"), ("zip", "_zip"),
+    ("zipWith", "_zipWith"), ("enumerate", "_enumerate"), ("take", "_take"), ("drop", "_drop"),
+    ("reverse", "_reverse"), ("sort", "_sort"), ("sortBy", "_sortBy"), ("concat", "_concat"),
+    ("append", "_append"), ("headOr", "_headOr"), ("lastOr", "_lastOr"), ("tail", "_tail"),
+    ("elem", "_elem"), ("indexOf", "_indexOf"), ("pick", "_pick"), ("select", "_select"),
+    ("chars", "_chars"), ("bytesOf", "_bytesOf"), ("stringOfBytes", "_stringOfBytes"),
+    ("split", "_split"), ("join", "_join"), ("upper", "_upper"), ("lower", "_lower"),
+    ("trim", "_trim"), ("replaceAll", "_replaceAll"), ("substring", "_substring"),
+    ("startsWith", "_startsWith"), ("endsWith", "_endsWith"), ("contains", "_contains"),
+    ("charAt", "_charAt"), ("charAtOr", "_charAtOr"), ("ord", "_ord"), ("chr", "_chr"),
+    ("parseInt", "_parseInt"), ("parseFloat", "_parseFloat"), ("toString", "_toString"),
+    ("isInt", "_isInt"), ("isFloat", "_isFloat"), ("isBool", "_isBool"), ("isString", "_isString"),
+    ("isList", "_isList"), ("isTuple", "_isTuple"), ("isRecord", "_isRecord"), ("isUnit", "_isUnit"),
+    ("isFunction", "_isFunction"), ("abs", "_abs"), ("min", "_min"), ("max", "_max"),
+    ("clamp", "_clamp"), ("sign", "_sign"), ("sqrt", "_sqrt"), ("sin", "_sin"), ("cos", "_cos"),
+    ("tan", "_tan"), ("exp", "_exp"), ("log", "_log"), ("floor", "_floor"), ("ceil", "_ceil"),
+    ("round", "_round"), ("toFixed", "_toFixed"), ("pi", "_PI"), ("e", "_E"), ("readLine", "_readLine"),
+    ("readAllStdin", "_readAllStdin"), ("stdinLines", "_stdinLines"), ("readFile", "_readFile"),
+    ("writeFile", "_writeFile"), ("fileExists", "_fileExists"), ("mkdirP", "_mkdirP"),
+    ("runCommand", "_runCommand"), ("exitWith", "_exitWith")
+]
+
+def lookup_pair(pairs, key) =
+    fold(fn(state, pair) => pick(state[0], state, pick(pair[0] == key, (true, pair[1]), state)), (false, ""), pairs)
+
+# Python double-quoted string literal for a Quilnath string value.
+def py_repr_str(s) =
+    let esc = fn(acc, ch) =>
+        pick(ch == "\\", acc + "\\\\",
+          pick(ch == "\"", acc + "\\\"",
+            pick(ch == "\n", acc + "\\n",
+              pick(ch == "\t", acc + "\\t",
+                pick(ch == "\r", acc + "\\r", acc + ch)))))
+    in "\"" + fold(esc, "", chars(s)) + "\""
+
+def resolve_var_name(users, name) =
+    pick(elem(users, name), name, let m = lookup_pair(builtin_map, name) in pick(m[0], m[1], name))
+
+def push_parts(stack, parts) =
+    fold(fn(acc, part) => append(acc, part), stack, reverse(parts))
+
+def expand_gen(item, rest) =
+    let node = item[1] in let users = item[2]
+    in let handler = pick(node[0] == "int", fn() => {out: [], stack: push_parts(rest, [("text", toString(node[1]))]), done: false},
+      pick(node[0] == "float", fn() => {out: [], stack: push_parts(rest, [("text", toString(node[1]))]), done: false},
+        pick(node[0] == "str", fn() => {out: [], stack: push_parts(rest, [("text", py_repr_str(node[1]))]), done: false},
+          pick(node[0] == "bool", fn() => {out: [], stack: push_parts(rest, [("text", pick(node[1], "True", "False"))]), done: false},
+            pick(node[0] == "unit", fn() => {out: [], stack: push_parts(rest, [("text", "_UNIT")]), done: false},
+              pick(node[0] == "var", fn() => {out: [], stack: push_parts(rest, [("text", resolve_var_name(users, node[1]))]), done: false},
+                pick(node[0] == "list", fn() => {out: [], stack: push_parts(rest, concat([("text", "[")], concat(fold(fn(acc, x) => concat(acc, [("node", x, users), ("text", ", ")]), [], node[1]), [("text", "]")]))), done: false},
+                  pick(node[0] == "tuple", fn() => {out: [], stack: push_parts(rest, concat([("text", "(")], concat(fold(fn(acc, x) => concat(acc, [("node", x, users), ("text", ", ")]), [], node[1]), [("text", ")")]))), done: false},
+                    pick(node[0] == "record", fn() => {out: [], stack: push_parts(rest, concat([("text", "_Record({")], concat(fold(fn(acc, f) => concat(acc, [("text", py_repr_str(f[0]) + ": "), ("node", f[1], users), ("text", ", ")]), [], node[1]), [("text", "})")]))), done: false},
+                      pick(node[0] == "let", fn() => {out: [], stack: push_parts(rest, [("text", "(lambda " + node[1] + ": "), ("node", node[3], append(users, node[1])), ("text", ")("), ("node", node[2], users), ("text", ")")]), done: false},
+                        pick(node[0] == "fn", fn() => {out: [], stack: push_parts(rest, [("text", "(lambda " + join(", ", node[1]) + ": "), ("node", node[2], concat(users, node[1])), ("text", ")")]), done: false},
+                          pick(node[0] == "call", fn() => {out: [], stack: push_parts(rest, concat([("node", node[1], users), ("text", "(")], concat(fold(fn(acc, a) => concat(acc, [("node", a, users), ("text", ", ")]), [], node[2]), [("text", ")")]))), done: false},
+                            pick(node[0] == "unary", fn() => {out: [], stack: push_parts(rest, [("text", pick(node[1] == "-", "_neg(", "_not(")), ("node", node[2], users), ("text", ")")]), done: false},
+                              pick(node[0] == "bin", fn() => {out: [], stack: push_parts(rest, [("text", "_binop(" + py_repr_str(node[1]) + ", "), ("node", node[2], users), ("text", ", "), ("node", node[3], users), ("text", ")")]), done: false},
+                                pick(node[0] == "index", fn() => {out: [], stack: push_parts(rest, [("text", "_index("), ("node", node[1], users), ("text", ", "), ("node", node[2], users), ("text", ")")]), done: false},
+                                  pick(node[0] == "field", fn() => {out: [], stack: push_parts(rest, [("text", "_field("), ("node", node[1], users), ("text", ", " + py_repr_str(node[2]) + ")")]), done: false},
+                                    fn() => {out: [], stack: rest, done: false}))))))))))))))))
+    in handler()
+
+def gen(node, users) =
+    let step = fn(state, _i) =>
+        pick(state.done | length(state.stack) == 0, fn() => {out: state.out, stack: [], done: true},
+          fn() => let item = lastOr([], state.stack) in let rest = drop_last(state.stack)
+                  in pick(item[0] == "text", fn() => {out: append(state.out, item[1]), stack: rest, done: false},
+                    fn() => let expanded = expand_gen(item, rest) in {out: state.out, stack: expanded.stack, done: false})())()
+    in join("", fold(step, {out: [], stack: [("node", node, users)], done: false}, range(length(toString(node)) * 20 + 1000)).out)
+
+# ------------------------------------------------------- generated prelude
+# Python source emitted at the top of every compiled program. It uses
+# only single-quoted strings so it can live inside Quilnath strings.
+def prelude() = join(chr(10), [
+    "import sys, math, subprocess, os",
+    "class _UnitType:",
+    "    def __repr__(self): return '()'",
+    "_UNIT = _UnitType()",
+    "class _Record:",
+    "    def __init__(self, fields): self.fields = dict(fields)",
+    "    def __repr__(self): return '{' + ', '.join(k + ': ' + _to_string(v) for k, v in self.fields.items()) + '}'",
+    "    def __eq__(self, other): return isinstance(other, _Record) and self.fields == other.fields",
+    "def _is_int(v): return isinstance(v, int) and not isinstance(v, bool)",
+    "def _is_num(v): return _is_int(v) or isinstance(v, float)",
+    "def _type_name(v):",
+    "    return 'Bool' if isinstance(v, bool) else 'Int' if _is_int(v) else 'Float' if isinstance(v, float) else 'String' if isinstance(v, str) else 'List' if isinstance(v, list) else 'Tuple' if isinstance(v, tuple) else 'Record' if isinstance(v, _Record) else 'Unit' if v is _UNIT else 'Function'",
+    "def _to_string(v):",
+    "    if v is _UNIT: return '()'",
+    "    if isinstance(v, bool): return 'true' if v else 'false'",
+    "    if _is_int(v): return str(v)",
+    "    if isinstance(v, float): return repr(v)",
+    "    if isinstance(v, str): return v",
+    "    if isinstance(v, list): return '[' + ', '.join(_to_string(x) for x in v) + ']'",
+    "    if isinstance(v, tuple): return '(' + ', '.join(_to_string(x) for x in v) + ')'",
+    "    if isinstance(v, _Record): return '{' + ', '.join(k + ': ' + _to_string(x) for k, x in v.fields.items()) + '}'",
+    "    return repr(v)",
+    "def _values_equal(a, b):",
+    "    if isinstance(a, bool) or isinstance(b, bool): return isinstance(a, bool) and isinstance(b, bool) and a == b",
+    "    if _is_num(a) and _is_num(b): return a == b",
+    "    if type(a) is not type(b): return False",
+    "    if isinstance(a, list): return len(a) == len(b) and all(_values_equal(x, y) for x, y in zip(a, b))",
+    "    if isinstance(a, tuple): return len(a) == len(b) and all(_values_equal(x, y) for x, y in zip(a, b))",
+    "    if isinstance(a, _Record): return set(a.fields) == set(b.fields) and all(_values_equal(a.fields[k], b.fields[k]) for k in a.fields)",
+    "    return a == b",
+    "def _binop(op, a, b):",
+    "    if op == '+' and isinstance(a, str) and isinstance(b, str): return a + b",
+    "    if op == '==': return _values_equal(a, b)",
+    "    if op == '!=': return not _values_equal(a, b)",
+    "    if op == '<': return a < b",
+    "    if op == '<=': return a <= b",
+    "    if op == '>': return a > b",
+    "    if op == '>=': return a >= b",
+    "    if op == '&': return bool(a) and bool(b)",
+    "    if op == '|': return bool(a) or bool(b)",
+    "    if op == '/' and b == 0: raise ZeroDivisionError('division by zero')",
+    "    if op == '%' and b == 0: raise ZeroDivisionError('division by zero')",
+    "    if op == '/' and _is_int(a) and _is_int(b):",
+    "        q = abs(a) // abs(b)",
+    "        return q if (a < 0) == (b < 0) else -q",
+    "    if op == '%' and _is_int(a) and _is_int(b):",
+    "        q = abs(a) // abs(b)",
+    "        q = -q if (a < 0) != (b < 0) else q",
+    "        return a - q * b",
+    "    if op == '+': return a + b",
+    "    if op == '-': return a - b",
+    "    if op == '*': return a * b",
+    "    if op == '/': return a / b",
+    "    if op == '%': return a % b",
+    "    if _is_int(a) and _is_int(b) and b >= 0: return a ** b",
+    "    return float(a) ** float(b)",
+    "def _neg(v): return -v",
+    "def _not(v): return not v",
+    "def _index(t, i):",
+    "    if i < 0 or i >= len(t): raise IndexError('index out of range')",
+    "    return t[i]",
+    "def _field(t, name): return t.fields[name]",
+    "def _print(v): sys.stdout.write(_to_string(v) + chr(10)); sys.stdout.flush(); return _UNIT",
+    "def _printErr(v): sys.stderr.write(_to_string(v) + chr(10)); sys.stderr.flush(); return _UNIT",
+    "def _writeStdout(s): sys.stdout.write(s); sys.stdout.flush(); return _UNIT",
+    "def _writeStdoutBytes(xs): sys.stdout.buffer.write(bytes(xs)); sys.stdout.buffer.flush(); return _UNIT",
+    "def _length(v): return len(v)",
+    "def _range(*args): return list(range(*args))",
+    "def _map(f, xs): return [f(x) for x in xs]",
+    "def _filter(f, xs): return [x for x in xs if f(x)]",
+    "def _fold(f, acc, xs):",
+    "    for x in xs: acc = f(acc, x)",
+    "    return acc",
+    "def _foldr(f, acc, xs):",
+    "    for x in reversed(xs): acc = f(x, acc)",
+    "    return acc",
+    "def _scan(f, acc, xs):",
+    "    out = [acc]",
+    "    for x in xs: acc = f(acc, x); out.append(acc)",
+    "    return out",
+    "def _iterate(n, f, s):",
+    "    for _ in range(n): s = f(s)",
+    "    return s",
+    "def _trace(n, f, s):",
+    "    out = []",
+    "    for _ in range(n): s = f(s); out.append(s)",
+    "    return out",
+    "def _zip(a, b): return [(x, y) for x, y in zip(a, b)]",
+    "def _zipWith(f, a, b): return [f(x, y) for x, y in zip(a, b)]",
+    "def _enumerate(xs): return [(i, x) for i, x in enumerate(xs)]",
+    "def _take(n, xs): return xs[:n]",
+    "def _drop(n, xs): return xs[n:]",
+    "def _reverse(xs): return list(reversed(xs))",
+    "def _sort(xs): return sorted(xs)",
+    "def _sortBy(f, xs): return [x for _, x in sorted(enumerate(xs), key=lambda t: (f(t[1]), t[0]))]",
+    "def _concat(a, b): return list(a) + list(b)",
+    "def _append(xs, x): return list(xs) + [x]",
+    "def _headOr(d, xs): return xs[0] if xs else d",
+    "def _lastOr(d, xs): return xs[-1] if xs else d",
+    "def _tail(xs): return list(xs[1:])",
+    "def _elem(xs, v): return any(_values_equal(x, v) for x in xs)",
+    "def _indexOf(xs, v):",
+    "    for i, x in enumerate(xs):",
+    "        if _values_equal(x, v): return i",
+    "    return -1",
+    "def _pick(c, a, b): return a if c else b",
+    "def _select(m, a, b): return [x if k else y for k, x, y in zip(m, a, b)]",
+    "def _chars(s): return list(s)",
+    "def _bytesOf(s): return list(s.encode('utf-8'))",
+    "def _stringOfBytes(xs): return bytes(xs).decode('utf-8')",
+    "def _split(s, sep): return s.split(sep)",
+    "def _join(sep, xs): return sep.join(xs)",
+    "def _upper(s): return s.upper()",
+    "def _lower(s): return s.lower()",
+    "def _trim(s): return s.strip()",
+    "def _replaceAll(s, old, new): return s.replace(old, new)",
+    "def _substring(s, start, count): return s[start:start + count]",
+    "def _startsWith(s, p): return s.startswith(p)",
+    "def _endsWith(s, p): return s.endswith(p)",
+    "def _contains(a, b): return b in a if isinstance(a, str) else any(_values_equal(x, b) for x in a)",
+    "def _charAt(s, i): return s[i]",
+    "def _charAtOr(s, i, d): return s[i] if 0 <= i < len(s) else d",
+    "def _ord(s): return ord(s)",
+    "def _chr(n): return chr(n)",
+    "def _parseInt(s):",
+    "    try: return (True, int(s.strip(), 10), '')",
+    "    except ValueError: return (False, 0, 'not an integer')",
+    "def _parseFloat(s):",
+    "    try: return (True, float(s.strip()), '')",
+    "    except ValueError: return (False, 0.0, 'not a float')",
+    "def _toString(v): return _to_string(v)",
+    "def _isInt(v): return _is_int(v)",
+    "def _isFloat(v): return isinstance(v, float)",
+    "def _isBool(v): return isinstance(v, bool)",
+    "def _isString(v): return isinstance(v, str)",
+    "def _isList(v): return isinstance(v, list)",
+    "def _isTuple(v): return isinstance(v, tuple)",
+    "def _isRecord(v): return isinstance(v, _Record)",
+    "def _isUnit(v): return v is _UNIT",
+    "def _isFunction(v): return callable(v)",
+    "def _abs(v): return abs(v)",
+    "def _min(a, b): return a if a <= b else b",
+    "def _max(a, b): return a if a >= b else b",
+    "def _clamp(v, lo, hi): return min(max(v, lo), hi)",
+    "def _sign(v): return -1 if v < 0 else (1 if v > 0 else 0)",
+    "def _sqrt(v): return math.sqrt(float(v))",
+    "def _sin(v): return math.sin(float(v))",
+    "def _cos(v): return math.cos(float(v))",
+    "def _tan(v): return math.tan(float(v))",
+    "def _exp(v): return math.exp(float(v))",
+    "def _log(v): return math.log(float(v))",
+    "def _floor(v): return math.floor(float(v))",
+    "def _ceil(v): return math.ceil(float(v))",
+    "def _round(v):",
+    "    v = float(v); return math.floor(v + 0.5) if v >= 0 else -math.floor(-v + 0.5)",
+    "def _toFixed(v, digits):",
+    "    v = float(v); scale = 10 ** digits",
+    "    scaled = math.floor(v * scale + 0.5) if v >= 0 else -math.floor(-v * scale + 0.5)",
+    "    sign = '-' if scaled < 0 else ''",
+    "    whole, frac = divmod(abs(scaled), scale)",
+    "    return sign + str(whole) if digits == 0 else sign + str(whole) + '.' + str(frac).rjust(digits, '0')",
+    "_PI = math.pi",
+    "_E = math.e",
+    "def _readLine():",
+    "    line = sys.stdin.readline()",
+    "    if line == '': return (False, '', 'eof')",
+    "    return (True, line.rstrip(chr(10)).rstrip(chr(13)), '')",
+    "def _readAllStdin(): return (True, sys.stdin.read(), '')",
+    "def _stdinLines():",
+    "    text = sys.stdin.read()",
+    "    if text == '': return []",
+    "    lines = text.split(chr(10))",
+    "    if lines and lines[-1] == '': lines.pop()",
+    "    return [ln.rstrip(chr(13)) for ln in lines]",
+    "def _readFile(path):",
+    "    try:",
+    "        with open(path, 'r', encoding='utf-8') as fh: return (True, fh.read(), '')",
+    "    except OSError as e: return (False, '', str(e))",
+    "def _writeFile(path, content):",
+    "    try:",
+    "        with open(path, 'w', encoding='utf-8') as fh: fh.write(content)",
+    "        return (True, '', '')",
+    "    except OSError as e: return (False, '', str(e))",
+    "def _fileExists(path): return os.path.exists(path)",
+    "def _mkdirP(path):",
+    "    try: os.makedirs(path, exist_ok=True); return (True, '', '')",
+    "    except OSError as e: return (False, '', str(e))",
+    "def _runCommand(argv):",
+    "    p = subprocess.run(argv, capture_output=True, text=True)",
+    "    return (p.returncode, p.stdout, p.stderr)",
+    "def _exitWith(code): raise SystemExit(code)",
+])
+
+# ------------------------------------------------------- declarations
+def index_of_char(text, ch) =
+    fold(fn(state, pair) => pick(state[1], state, pick(pair[1] == ch, (pair[0], true), state)), (-1, false), enumerate(chars(text)))[0]
+
+def is_blank_line(line) = length(trim(line)) == 0 | startsWith(trim(line), "#")
+
+def safe_sub(text, start, count) =
+    pick(start < 0 | count < 0 | start > length(text), fn() => "", fn() => substring(text, start, count))()
+
+# Returns (kind, name, params, expr_text, err) for one decl line.
+def parse_decl_header(line) =
+    let t = trim(line)
+    in pick(length(t) <= 4, ("", "", [], "", "blank line"),
+      pick(startsWith(t, "def "),
+        let rest = trim(safe_sub(t, 4, length(t) - 4))
+        in let open_idx = index_of_char(rest, "(")
+           in pick(open_idx < 0, ("", "", [], "", "def without parameter list"),
+             let close_idx = index_of_char(safe_sub(rest, open_idx + 1, length(rest) - open_idx - 1), ")")
+             in pick(close_idx < 0, ("", "", [], "", "def without closing parenthesis"),
+               let params_text = trim(safe_sub(rest, open_idx + 1, close_idx))
+               in let tail = safe_sub(rest, open_idx + close_idx + 2, length(rest) - open_idx - close_idx - 2)
+                  in let eq_idx = index_of_char(tail, "=")
+                     in pick(eq_idx < 0, ("", "", [], "", "def without '='"),
+                       ("def", trim(safe_sub(rest, 0, open_idx)),
+                         filter(fn(p) => length(trim(p)) > 0, split(params_text, ",")), 
+                         trim(safe_sub(tail, eq_idx + 1, length(tail) - eq_idx - 1)), "")))),
+        pick(startsWith(t, "let "),
+          let rest = trim(safe_sub(t, 4, length(t) - 4))
+          in let eq_idx = index_of_char(rest, "=")
+             in pick(eq_idx < 0, ("", "", [], "", "let without '='"),
+               ("let", trim(safe_sub(rest, 0, eq_idx)), [], trim(safe_sub(rest, eq_idx + 1, length(rest) - eq_idx - 1)), "")),
+          ("", "", [], "", "expected a def or let declaration: " + t))))
+
+# Paren/bracket/brace depth of a text, ignoring strings and comments.
+def text_depth(text) =
+    let step = fn(state, ch) =>
+        pick(state[2], (state[0], state[1], false),
+          pick(state[1], pick(ch == "\\", (state[0], true, true), pick(ch == "\"", (state[0], false, false), (state[0], true, false))),
+            pick(ch == "\"", (state[0], true, false),
+              pick(ch == "#", (state[0], state[1], false),
+                pick(ch == "(" | ch == "[" | ch == "{", (state[0] + 1, state[1], false),
+                  pick(ch == ")" | ch == "]" | ch == "}", (state[0] - 1, state[1], false),
+                    (state[0], state[1], false)))))))
+    in fold(step, (0, false, false), chars(text))[0]
+
+# Group physical lines into logical declarations: a declaration runs
+# until delimiter depth returns to zero and the next line starts a new
+# top-level declaration (def / let at column zero). Depth is tracked
+# incrementally, one line at a time.
+def is_decl_start(line) = startsWith(line, "def ") | startsWith(line, "let ")
+def group_lines(lines) =
+    let step = fn(state, line) =>
+        pick(is_blank_line(line) & length(state[1]) == 0, state,
+          pick(length(state[1]) == 0, (state[0], line, text_depth(line)),
+            pick(state[2] > 0 | !is_decl_start(line), (state[0], state[1] + "\n" + line, state[2] + text_depth(line)),
+              (append(state[0], state[1]), line, text_depth(line)))))
+    in let done = fold(step, ([], "", 0), lines)
+       in pick(length(done[1]) == 0, done[0], append(done[0], done[1]))
+
+def collect_users(lines) =
+    fold(fn(users, line) =>
+        pick(is_blank_line(line), users,
+          let h = parse_decl_header(line) in pick(h[4] == "", append(users, h[1]), users)),
+      [], lines)
+
+# Compile one decl line to Python source. Returns (chunk, main_arity, err).
+def compile_decl(line, users) =
+    let h = parse_decl_header(line)
+    in pick(h[4] != "", fn() => ("", -1, h[4]),
+      fn() => let tok = tokenize(h[3])
+              in pick(tok[1] != "", fn() => ("", -1, tok[1]),
+                fn() => let parsed = parse_expr_tokens(tok[0])
+                        in pick(parsed[1] != "", fn() => ("", -1, parsed[1]),
+                          fn() => pick(h[0] == "def",
+                            ("def " + h[1] + "(" + join(", ", h[2]) + "):\n    return " + gen(parsed[0], users), pick(h[1] == "main", length(h[2]), -1), ""),
+                            (h[1] + " = " + gen(parsed[0], users), -1, "")))())())()
+
+def compile_source(text) =
+    let lines = group_lines(split(text, "\n"))
+    in let users = collect_users(lines)
+       in let step = fn(state, line) =>
+              pick(state[2] != "" | is_blank_line(line), state,
+                let c = compile_decl(line, users)
+                in pick(c[2] != "", (state[0], state[1], c[2]), (append(state[0], c[0]), pick(c[1] >= 0, c[1], state[1]), "")))
+          in let done = fold(step, ([], -1, ""), lines)
+             in pick(done[2] != "", ("", done[2]),
+               pick(done[1] < 0, ("", "program has no main function"),
+                 (prelude() + chr(10) + join(chr(10), done[0]) + chr(10) + pick(done[1] == 1, "main(sys.argv[1:])", "main()"), "")))
+
+def report_and_exit(message) =
+    let _ = printErr("weave: " + message) in exitWith(1)
+
+# Conditional effects go through a thunk: pick selects a function value
+# (pure), and only the chosen function is called.
+def on_error(ok, message) = pick(ok, fn() => (), fn() => report_and_exit(message))()
+
+def compile_file(input_path, output_path) =
+    let r = readFile(input_path)
+    in let _ = on_error(r[0], "cannot read " + input_path + ": " + r[2])
+       in let c = compile_source(r[1])
+          in let _ = on_error(c[1] == "", c[1])
+             in let w = writeFile(output_path, c[0])
+                in on_error(w[0], "cannot write " + output_path + ": " + w[2])
+
+def show_tokens(path) =
+    let r = readFile(path)
+    in let _ = on_error(r[0], "cannot read " + path + ": " + r[2])
+       in let t = tokenize(r[1])
+          in let _ = on_error(t[1] == "", t[1])
+             in fold(fn(acc, tok) => print(tok), (), t[0])
+
+def show_ast(path) =
+    let r = readFile(path)
+    in let _ = on_error(r[0], "cannot read " + path + ": " + r[2])
+       in let step = fn(acc, line) =>
+              let h = parse_decl_header(line) in let parsed = parse_expr_tokens(tokenize(h[3])[0])
+              in let msg = pick(is_blank_line(line), "", pick(parsed[1] != "", "error: " + parsed[1], h[0] + " " + h[1] + " => " + toString(parsed[0])))
+                 in let _ = pick(length(msg) == 0, fn() => (), fn() => print(msg))() in acc
+          in fold(step, (), group_lines(split(r[1], "\n")))
+
+def main(args) =
+    pick(length(args) == 2 & args[0] == "--tokens", fn() => show_tokens(args[1]),
+      pick(length(args) == 2 & args[0] == "--ast", fn() => show_ast(args[1]),
+        pick(length(args) == 2, fn() => compile_file(args[0], args[1]),
+          fn() => report_and_exit("usage: weave.zorve [--tokens | --ast] INPUT.zorve [OUTPUT.py]"))))()
